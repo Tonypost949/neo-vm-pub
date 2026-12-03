@@ -1,0 +1,65 @@
+name: free-vm
+
+# A free, unlimited 4 vCPU / 16 GB / 14 GB Ubuntu 24.04 box that lives outside the PC.
+# Public repos: unlimited minutes. Max 6 hours per job.
+
+on:
+  workflow_dispatch:
+    inputs:
+      task:
+        description: "shell command to run on the runner"
+        required: false
+        default: "uname -a && nproc && free -h && df -h /"
+  schedule:
+    - cron: "17 */6 * * *"   # every 6 hours, keeps the box in rotation
+
+concurrency:
+  group: free-vm
+  cancel-in-progress: false
+
+jobs:
+  run:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Machine spec sheet
+        run: |
+          echo "## runner" >> $GITHUB_STEP_SUMMARY
+          bash scripts/vm-info.sh | tee -a $GITHUB_STEP_SUMMARY || true
+
+      - name: Install toolchain
+        run: |
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
+            build-essential ffmpeg imagemagick tesseract-ocr poppler-utils \
+            jq ripgrep sqlite3 unzip p7zip-full python3-pip
+          python3 -m pip install --quiet --break-system-packages \
+            requests beautifulsoup4 pandas openpyxl python-docx pypdf pytesseract pillow
+
+      - name: Run task
+        run: |
+          echo "running: ${{ inputs.task }}"
+          bash -lc "${{ inputs.task }}"
+
+      # ---- Optional: real interactive root SSH shell on this box (no card, no signup) ----
+      # Uncomment to get an "ssh xxx@nyc1.tmate.io" line in the job log for ~1 hour.
+      #
+      # - name: Open SSH shell
+      #   run: |
+      #     sudo apt-get install -y -qq tmate
+      #     tmate -S /tmp/tmate.sock new-session -d
+      #     tmate -S /tmp/tmate.sock wait tmate-ready
+      #     echo "SSH: $(tmate -S /tmp/tmate.sock display -p '#{tmate_ssh}')"
+      #     sleep 3600
+
+      - name: Save results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: free-vm-output-${{ github.run_id }}
+          path: |
+            output/**
+          if-no-files-found: ignore
+          retention-days: 7

@@ -1,0 +1,7 @@
+*.key
+*.pem
+.env
+output/
+node_modules/
+__pycache__/
+.venv/
