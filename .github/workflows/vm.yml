@@ -1,0 +1,115 @@
+name: vm
+
+# The general-purpose free VM. Pick a task, pick how long, get a 4 vCPU / 15 GB
+# Ubuntu 24.04 box for up to ~5.8 hours. Unlimited runs on public repos.
+#
+# No inbound ports. No GPU. The box is destroyed at the end of the job, so push
+# anything you want to keep back to the repo or to Google Drive.
+
+on:
+  workflow_dispatch:
+    inputs:
+      task:
+        description: "Shell command(s) to run on the box"
+        required: true
+        default: "uname -a && nproc && free -h && df -h /"
+      hours:
+        description: "Max runtime in hours (0.1 - 5.8)"
+        required: false
+        default: "1"
+      machine:
+        description: "Runner label"
+        required: false
+        default: "ubuntu-24.04"
+        type: choice
+        options:
+          - ubuntu-24.04
+          - ubuntu-24.04-arm
+          - ubuntu-22.04
+      keep_alive_minutes:
+        description: "Extra minutes to keep the box warm after the task (0 = shut down)"
+        required: false
+        default: "0"
+
+concurrency:
+  group: vm-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  guard:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    outputs:
+      minutes: ${{ steps.calc.outputs.minutes }}
+      ok: ${{ steps.budget.outputs.ok }}
+    steps:
+      - id: calc
+        name: Clamp runtime
+        run: |
+          # hard ceiling: 350 min per job, GitHub kills at 360
+          MIN=$(python3 -c "print(min(350, max(6, int(float('${{ inputs.hours }}')*60))))")
+          echo "minutes=$MIN" >> $GITHUB_OUTPUT
+          echo "requested ${{ inputs.hours }}h -> clamped to $MIN min"
+
+      - id: budget
+        name: Budget guard
+        run: |
+          set -e
+          # Public repos: unlimited minutes, nothing to check.
+          if [ "${{ github.event.repository.private }}" = "false" ]; then
+            echo "ok=true" >> $GITHUB_OUTPUT
+            echo "public repo: unlimited Actions minutes, no budget check needed"
+            exit 0
+          fi
+          # Private repos burn a 2000 min/month allowance. Refuse to start above 85%.
+          USED=$(gh api "users/${{ github.repository_owner }}/settings/billing/actions" \
+                 --jq '.total_minutes_used // 0' 2>/dev/null || echo 0)
+          LIMIT=2000
+          PCT=$(( USED * 100 / LIMIT ))
+          echo "private repo: $USED / $LIMIT min used ($PCT%)"
+          if [ "$PCT" -ge 85 ]; then
+            echo "ok=false" >> $GITHUB_OUTPUT
+            echo "::error::Refusing to start: $PCT% of the monthly quota is gone."
+            exit 1
+          fi
+          echo "ok=true" >> $GITHUB_OUTPUT
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  vm:
+    needs: guard
+    if: needs.guard.outputs.ok == 'true'
+    runs-on: ${{ inputs.machine }}
+    timeout-minutes: ${{ fromJSON(needs.guard.outputs.minutes) }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Spec sheet
+        run: |
+          echo "### machine" >> $GITHUB_STEP_SUMMARY
+          bash scripts/vm-info.sh | tee -a $GITHUB_STEP_SUMMARY || true
+
+      - name: Toolchain
+        run: bash scripts/install-tools.sh
+
+      - name: Task
+        run: |
+          mkdir -p output
+          bash -lc "${{ inputs.task }}" 2>&1 | tee output/run.log
+
+      - name: Keep warm
+        if: inputs.keep_alive_minutes != '0'
+        run: sleep $(( ${{ inputs.keep_alive_minutes }} * 60 ))
+
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: vm-output-${{ github.run_id }}
+          path: output/**
+          retention-days: 3
+          if-no-files-found: ignore
+
+      - name: Purge self
+        if: always()
+        run: echo "box terminates in a few seconds; nothing persists on disk"
